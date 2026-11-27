@@ -42,49 +42,86 @@ interface VoiceSearchModalProps {
 
 type CaptureStage = 'listening' | 'analyzing' | 'matched' | 'error';
 
-function blobToBase64(blob: Blob): Promise<string> {
-  return new Promise((resolve, reject) => {
-    const reader = new FileReader();
-    reader.onloadend = () => {
-      const result = typeof reader.result === 'string' ? reader.result : '';
-      const commaIdx = result.indexOf(',');
-      resolve(commaIdx >= 0 ? result.slice(commaIdx + 1) : result);
-    };
-    reader.onerror = () => reject(new Error('Could not read audio recording.'));
-    reader.readAsDataURL(blob);
-  });
+const TARGET_SAMPLE_RATE = 16000;
+const MAX_CAPTURE_SAMPLES = 128000; // 8 seconds @ 16kHz
+const AUTO_CAPTURE_MS = 5500;
+
+function downsampleTo16kInt16(input: Float32Array, inputSampleRate: number): Int16Array {
+  if (input.length === 0) return new Int16Array(0);
+  if (Math.abs(inputSampleRate - TARGET_SAMPLE_RATE) < 1) {
+    const out = new Int16Array(input.length);
+    for (let i = 0; i < input.length; i++) {
+      const clamped = Math.max(-1, Math.min(1, input[i]));
+      out[i] = clamped < 0 ? Math.round(clamped * 32768) : Math.round(clamped * 32767);
+    }
+    return out;
+  }
+
+  const ratio = inputSampleRate / TARGET_SAMPLE_RATE;
+  const outputLength = Math.max(1, Math.floor(input.length / ratio));
+  const out = new Int16Array(outputLength);
+
+  for (let i = 0; i < outputLength; i++) {
+    const pos = i * ratio;
+    const idx = Math.floor(pos);
+    const frac = pos - idx;
+    const s0 = input[idx] ?? 0;
+    const s1 = input[Math.min(idx + 1, input.length - 1)] ?? s0;
+    const sample = s0 + (s1 - s0) * frac;
+    const clamped = Math.max(-1, Math.min(1, sample));
+    out[i] = clamped < 0 ? Math.round(clamped * 32768) : Math.round(clamped * 32767);
+  }
+  return out;
 }
 
-function pickSupportedAudioMime(): string {
-  if (typeof MediaRecorder === 'undefined') return '';
-  const candidates = [
-    'audio/webm;codecs=opus',
-    'audio/webm',
-    'audio/mp4',
-    'audio/ogg;codecs=opus',
-  ];
-  for (const type of candidates) {
-    if (MediaRecorder.isTypeSupported(type)) return type;
+function pcmChunksToBase64(chunks: Int16Array[], totalSamples: number): string {
+  const sampleCount = Math.min(totalSamples, MAX_CAPTURE_SAMPLES);
+  if (sampleCount <= 0) return '';
+
+  const merged = new Int16Array(sampleCount);
+  let offset = 0;
+  for (const chunk of chunks) {
+    if (offset >= sampleCount) break;
+    const remaining = sampleCount - offset;
+    if (chunk.length <= remaining) {
+      merged.set(chunk, offset);
+      offset += chunk.length;
+    } else {
+      merged.set(chunk.subarray(0, remaining), offset);
+      offset += remaining;
+    }
   }
-  return '';
+
+  const bytes = new Uint8Array(merged.buffer, merged.byteOffset, merged.byteLength);
+  let binary = '';
+  const sliceSize = 8192;
+  for (let i = 0; i < bytes.length; i += sliceSize) {
+    const slice = bytes.subarray(i, Math.min(i + sliceSize, bytes.length));
+    binary += String.fromCharCode(...slice);
+  }
+  return btoa(binary);
 }
 
 export function VoiceSearchModal({ onIdentified, onClose }: VoiceSearchModalProps) {
   const [stage, setStage] = useState<CaptureStage>('listening');
   const [statusText, setStatusText] = useState(
-    'Play a song from another phone or speak a search...'
+    'Play a song from another phone or speak...'
   );
-  const [subText, setSubText] = useState('Listening to music, humming, or voice');
+  const [subText, setSubText] = useState('Listening to music melody & voice');
+  const [heardPreview, setHeardPreview] = useState('');
   const [levels, setLevels] = useState<number[]>(() => Array(14).fill(0.18));
   const [secondsElapsed, setSecondsElapsed] = useState(0);
   const [matchedInfo, setMatchedInfo] = useState<VoiceIdentifyResponse | null>(null);
   const [errorMsg, setErrorMsg] = useState<string | null>(null);
 
-  const mediaRecorderRef = useRef<MediaRecorder | null>(null);
   const streamRef = useRef<MediaStream | null>(null);
-  const chunksRef = useRef<Blob[]>([]);
-  const rafRef = useRef<number | null>(null);
   const audioCtxRef = useRef<AudioContext | null>(null);
+  const processorRef = useRef<ScriptProcessorNode | null>(null);
+  const pcmChunksRef = useRef<Int16Array[]>([]);
+  const totalPcmSamplesRef = useRef(0);
+  const speechTranscriptRef = useRef('');
+  const submittingRef = useRef(false);
+  const rafRef = useRef<number | null>(null);
   const autoStopTimerRef = useRef<number | null>(null);
   const tickTimerRef = useRef<number | null>(null);
   const recognitionRef = useRef<SpeechRecognitionLike | null>(null);
@@ -103,14 +140,15 @@ export function VoiceSearchModal({ onIdentified, onClose }: VoiceSearchModalProp
       window.clearInterval(tickTimerRef.current);
       tickTimerRef.current = null;
     }
-    if (mediaRecorderRef.current && mediaRecorderRef.current.state !== 'inactive') {
+    if (processorRef.current) {
       try {
-        mediaRecorderRef.current.stop();
+        processorRef.current.onaudioprocess = null;
+        processorRef.current.disconnect();
       } catch {
         // ignore
       }
+      processorRef.current = null;
     }
-    mediaRecorderRef.current = null;
     if (streamRef.current) {
       for (const track of streamRef.current.getTracks()) {
         track.stop();
@@ -123,6 +161,9 @@ export function VoiceSearchModal({ onIdentified, onClose }: VoiceSearchModalProp
     }
     if (recognitionRef.current) {
       try {
+        recognitionRef.current.onresult = null;
+        recognitionRef.current.onerror = null;
+        recognitionRef.current.onend = null;
         recognitionRef.current.abort();
       } catch {
         // ignore
@@ -148,7 +189,7 @@ export function VoiceSearchModal({ onIdentified, onClose }: VoiceSearchModalProp
 
       setStage('listening');
       setStatusText('Speak clearly to search...');
-      setSubText(reasonNotice || 'Using speech recognition fallback');
+      setSubText(reasonNotice || 'Listening for voice');
 
       try {
         const recognition = new Recognition();
@@ -214,80 +255,98 @@ export function VoiceSearchModal({ onIdentified, onClose }: VoiceSearchModalProp
     [onClose, onIdentified]
   );
 
-  const analyzeRecordedBlob = useCallback(
-    async (blob: Blob, mimeType: string) => {
+  const submitCapturedAudio = useCallback(async () => {
+    if (cancelledRef.current || submittingRef.current) return;
+    submittingRef.current = true;
+
+    const capturedChunks = pcmChunksRef.current;
+    const capturedCount = totalPcmSamplesRef.current;
+    const transcript = speechTranscriptRef.current.trim();
+
+    cleanupStreams();
+
+    const pcm16kBase64 = pcmChunksToBase64(capturedChunks, capturedCount);
+    if (pcm16kBase64.length < 100 && transcript.length < 2) {
+      setStage('error');
+      setErrorMsg('Recording was too short. Hold closer to the sound and try again.');
+      return;
+    }
+
+    setStage('analyzing');
+    setStatusText('Matching song & voice...');
+    setSubText('Fingerprinting melody and checking lyrics');
+
+    try {
+      const result = await safeFetchJson<VoiceIdentifyResponse>('/api/voice-identify', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          pcm16kBase64,
+          speechTranscript: transcript,
+        }),
+      });
+
       if (cancelledRef.current) return;
-      setStage('analyzing');
-      setStatusText('Identifying song or speech...');
-      setSubText('Analyzing melody, lyrics, and voice');
 
-      try {
-        const audioBase64 = await blobToBase64(blob);
-        const result = await safeFetchJson<VoiceIdentifyResponse>('/api/voice-identify', {
-          method: 'POST',
-          headers: { 'Content-Type': 'application/json' },
-          body: JSON.stringify({
-            audioBase64,
-            mimeType: mimeType || blob.type || 'audio/webm',
-          }),
-        });
-
-        if (cancelledRef.current) return;
-
-        if (!result.searchQuery || result.kind === 'unknown') {
-          setStage('error');
-          setErrorMsg(
-            'Could not recognize a clear song or voice. Hold the phone closer and try again.'
-          );
-          return;
-        }
-
-        setMatchedInfo(result);
-        setStage('matched');
-        setStatusText(
-          result.title
-            ? result.artist
-              ? `${result.title} — ${result.artist}`
-              : result.title
-            : result.searchQuery
-        );
-        setSubText(
-          result.kind === 'song' ? 'Song recognized · Opening results' : 'Voice understood'
-        );
-
-        window.setTimeout(() => {
-          if (!cancelledRef.current) {
-            onIdentified(result.searchQuery);
-            onClose();
-          }
-        }, 750);
-      } catch (err) {
-        if (cancelledRef.current) return;
-        const msg = err instanceof Error ? err.message : 'Unable to identify audio.';
-        if (/GEMINI_API_KEY/i.test(msg)) {
-          fallbackSpeechRecognition('Song recognition needs GEMINI_API_KEY; trying speech mode');
-          return;
-        }
+      if (!result.searchQuery || result.kind === 'unknown') {
         setStage('error');
-        setErrorMsg(msg);
+        setErrorMsg(
+          'Could not recognize a clear song or voice. Hold the phone speaker closer and try again.'
+        );
+        return;
       }
-    },
-    [fallbackSpeechRecognition, onClose, onIdentified]
-  );
+
+      setMatchedInfo(result);
+      setStage('matched');
+      setStatusText(
+        result.title
+          ? result.artist
+            ? `${result.title} — ${result.artist}`
+            : result.title
+          : result.searchQuery
+      );
+      setSubText(
+        result.kind === 'song' ? 'Song recognized · Searching YouTube' : 'Voice recognized'
+      );
+
+      window.setTimeout(() => {
+        if (!cancelledRef.current) {
+          onIdentified(result.searchQuery);
+          onClose();
+        }
+      }, 700);
+    } catch (err) {
+      if (cancelledRef.current) return;
+      const msg = err instanceof Error ? err.message : 'Unable to identify audio.';
+      setStage('error');
+      setErrorMsg(msg);
+    }
+  }, [cleanupStreams, onClose, onIdentified]);
 
   const startCapture = useCallback(async () => {
     cleanupStreams();
+    submittingRef.current = false;
+    pcmChunksRef.current = [];
+    totalPcmSamplesRef.current = 0;
+    speechTranscriptRef.current = '';
+    setHeardPreview('');
     setStage('listening');
     setErrorMsg(null);
     setMatchedInfo(null);
     setSecondsElapsed(0);
     setStatusText('Play a song from another phone or speak...');
-    setSubText('Listening for music, singing, or voice');
+    setSubText('Listening to music melody & voice');
+
+    const AudioCtx =
+      typeof window !== 'undefined'
+        ? window.AudioContext ||
+          (window as unknown as { webkitAudioContext?: typeof AudioContext }).webkitAudioContext
+        : undefined;
 
     if (
       typeof navigator === 'undefined' ||
       !navigator.mediaDevices?.getUserMedia ||
-      typeof MediaRecorder === 'undefined'
+      !AudioCtx
     ) {
       fallbackSpeechRecognition();
       return;
@@ -308,93 +367,103 @@ export function VoiceSearchModal({ onIdentified, onClose }: VoiceSearchModalProp
 
       streamRef.current = stream;
 
-      // Live audio level visualizer
-      try {
-        const AudioCtx =
-          window.AudioContext ||
-          (window as unknown as { webkitAudioContext: typeof AudioContext }).webkitAudioContext;
-        if (AudioCtx) {
-          const ctx = new AudioCtx();
-          audioCtxRef.current = ctx;
-          const source = ctx.createMediaStreamSource(stream);
-          const analyser = ctx.createAnalyser();
-          analyser.fftSize = 64;
-          source.connect(analyser);
-          const dataArray = new Uint8Array(analyser.frequencyBinCount);
-
-          const updateBars = () => {
-            if (cancelledRef.current) return;
-            analyser.getByteFrequencyData(dataArray);
-            const nextBars: number[] = [];
-            for (let i = 0; i < 14; i++) {
-              const val = dataArray[i] ?? 0;
-              nextBars.push(Math.max(0.14, Math.min(1, val / 180)));
-            }
-            setLevels(nextBars);
-            rafRef.current = requestAnimationFrame(updateBars);
-          };
-          rafRef.current = requestAnimationFrame(updateBars);
-        }
-      } catch {
-        // Visualizer optional
+      const ctx = new AudioCtx();
+      audioCtxRef.current = ctx;
+      if (ctx.state === 'suspended') {
+        await ctx.resume().catch(() => {});
       }
 
-      const mimeType = pickSupportedAudioMime();
-      const recorder = mimeType
-        ? new MediaRecorder(stream, { mimeType })
-        : new MediaRecorder(stream);
+      const source = ctx.createMediaStreamSource(stream);
+      const analyser = ctx.createAnalyser();
+      analyser.fftSize = 64;
 
-      chunksRef.current = [];
-      mediaRecorderRef.current = recorder;
+      // Capture 16kHz mono signed 16-bit PCM directly for Shazam acoustic fingerprinting
+      const processor = ctx.createScriptProcessor(4096, 1, 1);
+      processorRef.current = processor;
 
-      recorder.ondataavailable = (ev) => {
-        if (ev.data && ev.data.size > 0) {
-          chunksRef.current.push(ev.data);
+      const muteGain = ctx.createGain();
+      muteGain.gain.value = 0;
+
+      source.connect(analyser);
+      analyser.connect(processor);
+      processor.connect(muteGain);
+      muteGain.connect(ctx.destination);
+
+      processor.onaudioprocess = (ev) => {
+        if (cancelledRef.current || submittingRef.current) return;
+        if (totalPcmSamplesRef.current >= MAX_CAPTURE_SAMPLES) return;
+        const inputData = ev.inputBuffer.getChannelData(0);
+        const resampled = downsampleTo16kInt16(inputData, ctx.sampleRate);
+        if (resampled.length > 0) {
+          pcmChunksRef.current.push(resampled);
+          totalPcmSamplesRef.current += resampled.length;
         }
       };
 
-      recorder.onstop = () => {
-        if (rafRef.current) {
-          cancelAnimationFrame(rafRef.current);
-          rafRef.current = null;
+      // Live visualizer
+      const dataArray = new Uint8Array(analyser.frequencyBinCount);
+      const updateBars = () => {
+        if (cancelledRef.current || submittingRef.current) return;
+        analyser.getByteFrequencyData(dataArray);
+        const nextBars: number[] = [];
+        for (let i = 0; i < 14; i++) {
+          const val = dataArray[i] ?? 0;
+          nextBars.push(Math.max(0.14, Math.min(1, val / 180)));
         }
-        if (tickTimerRef.current) {
-          window.clearInterval(tickTimerRef.current);
-          tickTimerRef.current = null;
-        }
-        if (streamRef.current) {
-          for (const t of streamRef.current.getTracks()) t.stop();
-          streamRef.current = null;
-        }
-        if (audioCtxRef.current) {
-          audioCtxRef.current.close().catch(() => {});
-          audioCtxRef.current = null;
-        }
-
-        if (cancelledRef.current) return;
-        const finalMime = recorder.mimeType || mimeType || 'audio/webm';
-        const blob = new Blob(chunksRef.current, { type: finalMime });
-        if (blob.size < 400) {
-          setStage('error');
-          setErrorMsg('Recording was too short. Tap Try Again.');
-          return;
-        }
-        analyzeRecordedBlob(blob, finalMime);
+        setLevels(nextBars);
+        rafRef.current = requestAnimationFrame(updateBars);
       };
+      rafRef.current = requestAnimationFrame(updateBars);
 
-      recorder.start(250);
+      // Parallel continuous speech recognition (catches spoken queries or lyrics simultaneously)
+      const win = window as unknown as {
+        SpeechRecognition?: SpeechRecognitionCtor;
+        webkitSpeechRecognition?: SpeechRecognitionCtor;
+      };
+      const Recognition = win.SpeechRecognition || win.webkitSpeechRecognition;
+      if (Recognition) {
+        try {
+          const recognition = new Recognition();
+          recognition.lang = navigator.language || 'en-IN';
+          recognition.interimResults = true;
+          recognition.continuous = true;
+          recognition.maxAlternatives = 1;
+          recognitionRef.current = recognition;
+
+          recognition.onresult = (event) => {
+            if (cancelledRef.current || submittingRef.current) return;
+            let txt = '';
+            for (let i = 0; i < event.results.length; i++) {
+              const res = event.results[i];
+              if (res?.[0]?.transcript) {
+                txt += (txt ? ' ' : '') + res[0].transcript;
+              }
+            }
+            const clean = txt.replace(/\s+/g, ' ').trim();
+            if (clean) {
+              speechTranscriptRef.current = clean;
+              setHeardPreview(clean);
+            }
+          };
+
+          // Non-fatal: music playback often produces non-speech errors, let Shazam PCM continue
+          recognition.onerror = () => {};
+          recognition.onend = () => {};
+          recognition.start();
+        } catch {
+          // Parallel speech optional; Shazam PCM still captures everything
+        }
+      }
 
       const startedAt = Date.now();
       tickTimerRef.current = window.setInterval(() => {
-        setSecondsElapsed(Math.floor((Date.now() - startedAt) / 1000));
-      }, 250);
+        setSecondsElapsed(Math.min(6, Math.floor((Date.now() - startedAt) / 1000)));
+      }, 200);
 
-      // Automatically stop and identify after 6 seconds
+      // Automatically stop and fingerprint after 5.5 seconds
       autoStopTimerRef.current = window.setTimeout(() => {
-        if (mediaRecorderRef.current && mediaRecorderRef.current.state === 'recording') {
-          mediaRecorderRef.current.stop();
-        }
-      }, 6000);
+        submitCapturedAudio();
+      }, AUTO_CAPTURE_MS);
     } catch (err) {
       if (cancelledRef.current) return;
       const name = err instanceof Error ? err.name : '';
@@ -405,7 +474,7 @@ export function VoiceSearchModal({ onIdentified, onClose }: VoiceSearchModalProp
         fallbackSpeechRecognition();
       }
     }
-  }, [analyzeRecordedBlob, cleanupStreams, fallbackSpeechRecognition]);
+  }, [cleanupStreams, fallbackSpeechRecognition, submitCapturedAudio]);
 
   useEffect(() => {
     cancelledRef.current = false;
@@ -429,8 +498,8 @@ export function VoiceSearchModal({ onIdentified, onClose }: VoiceSearchModalProp
       window.clearTimeout(autoStopTimerRef.current);
       autoStopTimerRef.current = null;
     }
-    if (mediaRecorderRef.current && mediaRecorderRef.current.state === 'recording') {
-      mediaRecorderRef.current.stop();
+    if (audioCtxRef.current || pcmChunksRef.current.length > 0) {
+      submitCapturedAudio();
     } else if (recognitionRef.current) {
       recognitionRef.current.stop();
     }
@@ -514,6 +583,12 @@ export function VoiceSearchModal({ onIdentified, onClose }: VoiceSearchModalProp
                 ? `${subText} · ${secondsElapsed}s / 6s`
                 : subText}
           </p>
+
+          {stage === 'listening' && heardPreview && (
+            <p className="mt-2 line-clamp-2 text-xs italic text-[#E11D48] dark:text-[#FB7185]">
+              “{heardPreview}”
+            </p>
+          )}
 
           {stage === 'matched' && matchedInfo?.heardText && (
             <p className="mt-2 line-clamp-2 text-xs italic text-[#73716C] dark:text-[#A1A1AA]">

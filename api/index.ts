@@ -1,5 +1,6 @@
 import { GoogleGenAI, ThinkingLevel, Type } from '@google/genai';
 import express, { type NextFunction, type Request, type Response } from 'express';
+import { Shazam } from 'shazam-api';
 
 type ChannelTab = 'videos' | 'shorts' | 'live' | 'playlists' | 'about';
 
@@ -1802,118 +1803,217 @@ apiApp.post('/api/feed/smart', async (req: Request, res: Response) => {
   }
 });
 
+function pcmBase64ToSamples(pcm16kBase64: string): number[] {
+  const buf = Buffer.from(pcm16kBase64, 'base64');
+  const maxBytes = Math.min(buf.length, 256_000);
+  const samples: number[] = [];
+  for (let i = 0; i + 1 < maxBytes; i += 2) {
+    samples.push(buf.readInt16LE(i));
+  }
+  return samples;
+}
+
+function hasMeaningfulAudio(samples: number[]): boolean {
+  if (samples.length < 4000) return false;
+  let peak = 0;
+  for (let i = 0; i < samples.length; i += 4) {
+    const abs = Math.abs(samples[i]);
+    if (abs > peak) peak = abs;
+    if (peak >= 45) return true;
+  }
+  return false;
+}
+
+async function identifyWithShazam(
+  samples: number[]
+): Promise<{ title: string; artist: string } | null> {
+  try {
+    const shazam = new Shazam();
+    const recognitionPromise = shazam.fullRecognizeSong(samples);
+    const timeoutPromise = new Promise<null>((resolve) => {
+      setTimeout(() => resolve(null), 9000);
+    });
+    const raw = await Promise.race([recognitionPromise, timeoutPromise]);
+    const track = raw && typeof raw === 'object' ? (raw as any).track : null;
+    const title = typeof track?.title === 'string' ? track.title.trim() : '';
+    const artist = typeof track?.subtitle === 'string' ? track.subtitle.trim() : '';
+    if (!title) return null;
+    return { title, artist };
+  } catch {
+    return null;
+  }
+}
+
+function cleanSpokenQuery(rawText: string): string {
+  const normalized = rawText.replace(/\s+/g, ' ').trim();
+  if (!normalized) return '';
+  let cleaned = normalized
+    .replace(
+      /^(please\s+|hey\s+|ok\s+|search\s+for\s+|find\s+me\s+|show\s+me\s+|play\s+the\s+song\s+|play\s+song\s+|gaana\s+chalao\s+|gaana\s+sunao\s+|mujhe\s+)/i,
+      ''
+    )
+    .replace(
+      /\s+(on\s+youtube|song\s+chalao|gaana\s+chalao|gaana\s+sunao|chalao|sunao|bajao|lagao)$/i,
+      ''
+    )
+    .trim();
+  if (cleaned.length < 2) {
+    cleaned = normalized;
+  }
+  return cleaned.slice(0, 100);
+}
+
 apiApp.post('/api/voice-identify', async (req: Request, res: Response) => {
   try {
-    const { audioBase64, mimeType } = (req.body ?? {}) as {
+    const { pcm16kBase64, speechTranscript, audioBase64, mimeType } = (req.body ?? {}) as {
+      pcm16kBase64?: unknown;
+      speechTranscript?: unknown;
       audioBase64?: unknown;
       mimeType?: unknown;
     };
 
-    if (typeof audioBase64 !== 'string' || audioBase64.length < 100) {
-      return res.status(400).json({ error: 'No audio was captured. Please try again.' });
-    }
-    if (audioBase64.length > 7_000_000) {
-      return res.status(400).json({ error: 'Audio clip is too long. Please keep it under 10 seconds.' });
+    const rawPcm = typeof pcm16kBase64 === 'string' ? pcm16kBase64 : '';
+    const rawTranscript =
+      typeof speechTranscript === 'string' ? speechTranscript.replace(/\s+/g, ' ').trim() : '';
+    const rawAudio = typeof audioBase64 === 'string' ? audioBase64 : '';
+
+    if (rawPcm.length > 600_000 || rawAudio.length > 7_000_000 || rawTranscript.length > 500) {
+      return res.status(400).json({ error: 'Audio clip is too long. Please keep it under 8 seconds.' });
     }
 
+    if (rawPcm.length < 100 && rawAudio.length < 100 && rawTranscript.length < 2) {
+      return res.status(400).json({ error: 'No audio or speech was captured. Please try again.' });
+    }
+
+    // 1. Keyless Shazam Acoustic Fingerprinting (works for any song from phone speaker/TV/radio)
+    if (rawPcm.length >= 1000) {
+      const samples = pcmBase64ToSamples(rawPcm);
+      if (hasMeaningfulAudio(samples)) {
+        const shazamMatch = await identifyWithShazam(samples);
+        if (shazamMatch) {
+          const searchQuery = shazamMatch.artist
+            ? `${shazamMatch.title} ${shazamMatch.artist}`.trim()
+            : shazamMatch.title;
+          return res.json({
+            kind: 'song',
+            searchQuery: searchQuery.slice(0, 100),
+            title: shazamMatch.title,
+            artist: shazamMatch.artist,
+            heardText: rawTranscript,
+            confidence: 'high',
+          });
+        }
+      }
+    }
+
+    // 2. Optional Gemini audio fallback (only runs silently if GEMINI_API_KEY happens to exist)
     const ai = getGeminiClient();
-    if (!ai) {
-      return res.status(503).json({
-        error: 'Advanced song identification requires GEMINI_API_KEY in Settings > Secrets.',
-        code: 'MISSING_API_KEY',
-      });
-    }
+    if (ai && rawAudio.length >= 100) {
+      try {
+        const cleanMime =
+          typeof mimeType === 'string' && /^audio\/[a-z0-9.+-]+/i.test(mimeType)
+            ? mimeType.split(';')[0].trim().toLowerCase()
+            : 'audio/webm';
 
-    const cleanMime =
-      typeof mimeType === 'string' && /^audio\/[a-z0-9.+-]+/i.test(mimeType)
-        ? mimeType.split(';')[0].trim().toLowerCase()
-        : 'audio/webm';
+        const audioPart = {
+          inlineData: {
+            mimeType: cleanMime,
+            data: rawAudio,
+          },
+        };
 
-    const audioPart = {
-      inlineData: {
-        mimeType: cleanMime,
-        data: audioBase64,
-      },
-    };
+        const textPart = {
+          text: [
+            'Listen carefully to this microphone audio recording.',
+            'The user may be:',
+            '1. Playing a song or music video from another mobile phone or speaker near the mic.',
+            '2. Singing or humming a song melody or lyrics.',
+            '3. Speaking a voice search command or video/song name in Hindi, Hinglish, or English.',
+            rawTranscript ? `Browser speech hint: "${rawTranscript}"` : '',
+            'Identify the exact song (title + artist) or spoken YouTube searchQuery. Return kind: "unknown" if unclear.',
+          ]
+            .filter(Boolean)
+            .join('\n'),
+        };
 
-    const textPart = {
-      text: [
-        'Listen carefully to this microphone audio recording.',
-        'The user may be:',
-        '1. Playing a song or music video from another mobile phone or speaker near the mic (Hindi, Bollywood, Punjabi, English, Tamil, Telugu, devotional, lofi, etc.).',
-        '2. Singing or humming a song melody or lyrics.',
-        '3. Speaking a voice search command or video/song name in Hindi, Hinglish, or English.',
-        '',
-        'Identify what is in the audio:',
-        '- If it is a song (playing from a speaker, sung, or hummed), identify the exact song title and singer/artist/movie and produce the best YouTube searchQuery (e.g., "Kesariya Brahmastra Arijit Singh").',
-        '- If it is spoken speech, clean up any filler words and return the exact YouTube searchQuery (preserve Hindi/Hinglish/English intent cleanly in Latin or matching script).',
-        '- If the audio is pure silence or unintelligible noise, return kind: "unknown" and empty searchQuery.',
-      ].join('\n'),
-    };
-
-    const response = await ai.models.generateContent({
-      model: 'gemini-4-hydrogen',
-      contents: { parts: [audioPart, textPart] },
-      config: {
-        thinkingConfig: { thinkingLevel: ThinkingLevel.LOW },
-        responseMimeType: 'application/json',
-        responseSchema: {
-          type: Type.OBJECT,
-          properties: {
-            kind: {
-              type: Type.STRING,
-              description: 'One of: song, speech, unknown',
-            },
-            searchQuery: {
-              type: Type.STRING,
-              description: 'Best concise YouTube search query to find this exact song or spoken request',
-            },
-            title: {
-              type: Type.STRING,
-              description: 'Identified song title or spoken topic if known',
-            },
-            artist: {
-              type: Type.STRING,
-              description: 'Identified singer, artist, or channel if song',
-            },
-            heardText: {
-              type: Type.STRING,
-              description: 'Short snippet of lyrics or speech heard',
-            },
-            confidence: {
-              type: Type.STRING,
-              description: 'One of: high, medium, low',
+        const response = await ai.models.generateContent({
+          model: 'gemini-4-hydrogen',
+          contents: { parts: [audioPart, textPart] },
+          config: {
+            thinkingConfig: { thinkingLevel: ThinkingLevel.LOW },
+            responseMimeType: 'application/json',
+            responseSchema: {
+              type: Type.OBJECT,
+              properties: {
+                kind: { type: Type.STRING },
+                searchQuery: { type: Type.STRING },
+                title: { type: Type.STRING },
+                artist: { type: Type.STRING },
+                heardText: { type: Type.STRING },
+                confidence: { type: Type.STRING },
+              },
+              required: ['kind', 'searchQuery'],
             },
           },
-          required: ['kind', 'searchQuery'],
-        },
-      },
-    });
+        });
 
-    const rawJson = (response.text ?? '{}').trim();
-    const parsed = JSON.parse(rawJson) as {
-      kind?: string;
-      searchQuery?: string;
-      title?: string;
-      artist?: string;
-      heardText?: string;
-      confidence?: string;
-    };
+        const parsed = JSON.parse((response.text ?? '{}').trim()) as {
+          kind?: string;
+          searchQuery?: string;
+          title?: string;
+          artist?: string;
+          heardText?: string;
+          confidence?: string;
+        };
 
-    const kind =
-      parsed.kind === 'song' || parsed.kind === 'speech' ? parsed.kind : 'unknown';
-    const searchQuery = typeof parsed.searchQuery === 'string' ? parsed.searchQuery.trim() : '';
+        const kind =
+          parsed.kind === 'song' || parsed.kind === 'speech' ? parsed.kind : 'unknown';
+        const searchQuery =
+          typeof parsed.searchQuery === 'string' ? parsed.searchQuery.trim() : '';
+
+        if (kind !== 'unknown' && searchQuery) {
+          return res.json({
+            kind,
+            searchQuery: searchQuery.slice(0, 100),
+            title: typeof parsed.title === 'string' ? parsed.title.trim() : '',
+            artist: typeof parsed.artist === 'string' ? parsed.artist.trim() : '',
+            heardText:
+              typeof parsed.heardText === 'string' && parsed.heardText.trim()
+                ? parsed.heardText.trim()
+                : rawTranscript,
+            confidence:
+              parsed.confidence === 'high' || parsed.confidence === 'medium'
+                ? parsed.confidence
+                : 'medium',
+          });
+        }
+      } catch {
+        // Fall through seamlessly to speech transcript handling
+      }
+    }
+
+    // 3. Keyless Spoken Voice / Lyrics Fallback
+    if (rawTranscript.length >= 2) {
+      const cleanedQuery = cleanSpokenQuery(rawTranscript);
+      if (cleanedQuery.length >= 2) {
+        return res.json({
+          kind: 'speech',
+          searchQuery: cleanedQuery,
+          title: '',
+          artist: '',
+          heardText: rawTranscript,
+          confidence: 'medium',
+        });
+      }
+    }
 
     return res.json({
-      kind,
-      searchQuery,
-      title: typeof parsed.title === 'string' ? parsed.title.trim() : '',
-      artist: typeof parsed.artist === 'string' ? parsed.artist.trim() : '',
-      heardText: typeof parsed.heardText === 'string' ? parsed.heardText.trim() : '',
-      confidence:
-        parsed.confidence === 'high' || parsed.confidence === 'medium'
-          ? parsed.confidence
-          : 'low',
+      kind: 'unknown',
+      searchQuery: '',
+      title: '',
+      artist: '',
+      heardText: '',
+      confidence: 'low',
     });
   } catch (err) {
     const message =
