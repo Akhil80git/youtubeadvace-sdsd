@@ -300,7 +300,7 @@ export const MusicPlayerBar = forwardRef<MusicAudioHandle, MusicPlayerBarProps>(
         {/* Music Bar: mobile always, desktop when DesktopMusicSplitPlayer isn't active */}
         <aside
           aria-label="Music player"
-          className={`fixed inset-x-0 bottom-11 z-40 border-t border-[#E5E3DD] bg-white/95 text-[#111111] shadow-[0_-4px_20px_rgba(0,0,0,0.06)] backdrop-blur-md lg:bottom-0 lg:left-60 xl:left-64 dark:border-[#27272F] dark:bg-[#141418]/95 dark:text-[#F4F4F6] dark:shadow-none ${
+          className={`fixed inset-x-0 bottom-[calc(2.75rem+env(safe-area-inset-bottom))] z-40 border-t border-[#E5E3DD] bg-white/95 text-[#111111] shadow-[0_-4px_20px_rgba(0,0,0,0.06)] backdrop-blur-md lg:bottom-0 lg:left-60 xl:left-64 dark:border-[#27272F] dark:bg-[#141418]/95 dark:text-[#F4F4F6] dark:shadow-none ${
             hideDesktopBar ? 'lg:hidden' : ''
           }`}
         >
@@ -313,7 +313,13 @@ export const MusicPlayerBar = forwardRef<MusicAudioHandle, MusicPlayerBarProps>(
             aria-valuemax={Math.round(duration)}
             aria-valuenow={Math.round(currentTime)}
             onClick={handleSeek}
-            className="group relative h-1.5 w-full cursor-pointer bg-[#EAE7E1] transition-all hover:h-2 dark:bg-[#27272F]"
+            onPointerDown={(e) => {
+              if (!duration) return;
+              const rect = e.currentTarget.getBoundingClientRect();
+              const ratio = Math.max(0, Math.min(1, (e.clientX - rect.left) / rect.width));
+              seekToSeconds(ratio * duration);
+            }}
+            className="group relative h-2.5 w-full cursor-pointer touch-none bg-[#EAE7E1] transition-all hover:h-2.5 sm:h-1.5 sm:hover:h-2 dark:bg-[#27272F]"
           >
             <div
               style={{ width: `${progressPct}%` }}

@@ -25,6 +25,7 @@ export function MusicTrackRow({
 
   return (
     <div
+      data-media-id={item.id}
       className={`group flex items-center gap-3 rounded-xl border px-2.5 py-2 transition-colors sm:gap-4 sm:px-3.5 sm:py-2.5 ${
         isPlaying
           ? 'border-[#E11D48] bg-[#FFF1F3] shadow-xs dark:bg-[#E11D48]/15'

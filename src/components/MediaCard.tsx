@@ -173,7 +173,7 @@ export function MediaCard({
   }
 
   return (
-    <div className="group relative flex w-full flex-col">
+    <div data-media-id={item.id} className="group relative flex w-full flex-col">
       <div
         className={`relative w-full overflow-hidden rounded-xl bg-[#EAE7E1] dark:bg-[#1E1E24] ${
           isShort ? 'aspect-[9/16]' : 'aspect-video'

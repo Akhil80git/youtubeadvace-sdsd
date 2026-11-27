@@ -1,4 +1,4 @@
-import { Loader2, Mic, Music, Search, Square, X } from 'lucide-react';
+import { Loader2, Mic, Music, Search, Square, Volume2, X } from 'lucide-react';
 import { useCallback, useEffect, useRef, useState } from 'react';
 import type { VoiceIdentifyResponse } from '../types';
 import { safeFetchJson } from '../utils/api';
@@ -41,10 +41,27 @@ interface VoiceSearchModalProps {
 }
 
 type CaptureStage = 'listening' | 'analyzing' | 'matched' | 'error';
+type CaptureMode = 'song' | 'speak';
 
 const TARGET_SAMPLE_RATE = 16000;
 const MAX_CAPTURE_SAMPLES = 128000; // 8 seconds @ 16kHz
 const AUTO_CAPTURE_MS = 5500;
+
+function isLikelyMobileDevice(): boolean {
+  if (typeof navigator === 'undefined') return false;
+  return /Android|webOS|iPhone|iPad|iPod|BlackBerry|IEMobile|Opera Mini|Mobile/i.test(
+    navigator.userAgent
+  );
+}
+
+function hasSpeechRecognitionSupport(): boolean {
+  if (typeof window === 'undefined') return false;
+  const win = window as unknown as {
+    SpeechRecognition?: SpeechRecognitionCtor;
+    webkitSpeechRecognition?: SpeechRecognitionCtor;
+  };
+  return Boolean(win.SpeechRecognition || win.webkitSpeechRecognition);
+}
 
 function downsampleTo16kInt16(input: Float32Array, inputSampleRate: number): Int16Array {
   if (input.length === 0) return new Int16Array(0);
@@ -103,6 +120,7 @@ function pcmChunksToBase64(chunks: Int16Array[], totalSamples: number): string {
 }
 
 export function VoiceSearchModal({ onIdentified, onClose }: VoiceSearchModalProps) {
+  const [captureMode, setCaptureMode] = useState<CaptureMode>('song');
   const [stage, setStage] = useState<CaptureStage>('listening');
   const [statusText, setStatusText] = useState(
     'Play a song from another phone or speak...'
@@ -126,6 +144,8 @@ export function VoiceSearchModal({ onIdentified, onClose }: VoiceSearchModalProp
   const tickTimerRef = useRef<number | null>(null);
   const recognitionRef = useRef<SpeechRecognitionLike | null>(null);
   const cancelledRef = useRef(false);
+
+  const speechSupported = hasSpeechRecognitionSupport();
 
   const cleanupStreams = useCallback(() => {
     if (rafRef.current) {
@@ -172,8 +192,15 @@ export function VoiceSearchModal({ onIdentified, onClose }: VoiceSearchModalProp
     }
   }, []);
 
-  const fallbackSpeechRecognition = useCallback(
+  const startSpeakOnlyMode = useCallback(
     (reasonNotice?: string) => {
+      cleanupStreams();
+      setCaptureMode('speak');
+      setHeardPreview('');
+      setErrorMsg(null);
+      setMatchedInfo(null);
+      setSecondsElapsed(0);
+
       const win = window as unknown as {
         SpeechRecognition?: SpeechRecognitionCtor;
         webkitSpeechRecognition?: SpeechRecognitionCtor;
@@ -182,18 +209,18 @@ export function VoiceSearchModal({ onIdentified, onClose }: VoiceSearchModalProp
       if (!Recognition) {
         setStage('error');
         setErrorMsg(
-          reasonNotice || 'Microphone audio capture is unavailable on this browser.'
+          reasonNotice || 'Speech recognition is unavailable on this browser.'
         );
         return;
       }
 
       setStage('listening');
-      setStatusText('Speak clearly to search...');
-      setSubText(reasonNotice || 'Listening for voice');
+      setStatusText('Speak song, artist, or topic...');
+      setSubText(reasonNotice || 'Listening for your voice');
 
       try {
         const recognition = new Recognition();
-        recognition.lang = navigator.language || 'en-IN';
+        recognition.lang = navigator.languages?.[0] || navigator.language || 'en-IN';
         recognition.interimResults = true;
         recognition.continuous = false;
         recognition.maxAlternatives = 1;
@@ -242,7 +269,7 @@ export function VoiceSearchModal({ onIdentified, onClose }: VoiceSearchModalProp
             onClose();
           } else if (!submitted) {
             setStage('error');
-            setErrorMsg('No speech detected. Try again.');
+            setErrorMsg('No speech detected. Tap Try Again.');
           }
         };
 
@@ -252,7 +279,7 @@ export function VoiceSearchModal({ onIdentified, onClose }: VoiceSearchModalProp
         setErrorMsg('Unable to start voice search.');
       }
     },
-    [onClose, onIdentified]
+    [cleanupStreams, onClose, onIdentified]
   );
 
   const submitCapturedAudio = useCallback(async () => {
@@ -274,7 +301,7 @@ export function VoiceSearchModal({ onIdentified, onClose }: VoiceSearchModalProp
 
     setStage('analyzing');
     setStatusText('Matching song & voice...');
-    setSubText('Fingerprinting melody and checking lyrics');
+    setSubText('Fingerprinting melody and checking audio');
 
     try {
       const result = await safeFetchJson<VoiceIdentifyResponse>('/api/voice-identify', {
@@ -291,7 +318,7 @@ export function VoiceSearchModal({ onIdentified, onClose }: VoiceSearchModalProp
       if (!result.searchQuery || result.kind === 'unknown') {
         setStage('error');
         setErrorMsg(
-          'Could not recognize a clear song or voice. Hold the phone speaker closer and try again.'
+          'No song match found. Hold the speaker closer for Song mode, or tap Speak Search to say the name.'
         );
         return;
       }
@@ -323,8 +350,9 @@ export function VoiceSearchModal({ onIdentified, onClose }: VoiceSearchModalProp
     }
   }, [cleanupStreams, onClose, onIdentified]);
 
-  const startCapture = useCallback(async () => {
+  const startSongCapture = useCallback(async () => {
     cleanupStreams();
+    setCaptureMode('song');
     submittingRef.current = false;
     pcmChunksRef.current = [];
     totalPcmSamplesRef.current = 0;
@@ -334,8 +362,12 @@ export function VoiceSearchModal({ onIdentified, onClose }: VoiceSearchModalProp
     setErrorMsg(null);
     setMatchedInfo(null);
     setSecondsElapsed(0);
-    setStatusText('Play a song from another phone or speak...');
-    setSubText('Listening to music melody & voice');
+    setStatusText('Play a song from another phone or speaker...');
+    setSubText(
+      isLikelyMobileDevice()
+        ? 'Listening cleanly to music melody'
+        : 'Listening to music melody & voice'
+    );
 
     const AudioCtx =
       typeof window !== 'undefined'
@@ -348,8 +380,20 @@ export function VoiceSearchModal({ onIdentified, onClose }: VoiceSearchModalProp
       !navigator.mediaDevices?.getUserMedia ||
       !AudioCtx
     ) {
-      fallbackSpeechRecognition();
+      startSpeakOnlyMode('Music audio capture unavailable here · Switched to voice');
       return;
+    }
+
+    // Create & unlock AudioContext synchronously while user gesture is active (vital for iOS/Android)
+    let ctx: AudioContext | null = null;
+    try {
+      ctx = new AudioCtx();
+      audioCtxRef.current = ctx;
+      if (ctx.state === 'suspended') {
+        ctx.resume().catch(() => {});
+      }
+    } catch {
+      ctx = null;
     }
 
     try {
@@ -362,13 +406,16 @@ export function VoiceSearchModal({ onIdentified, onClose }: VoiceSearchModalProp
       });
       if (cancelledRef.current) {
         for (const t of stream.getTracks()) t.stop();
+        ctx?.close().catch(() => {});
         return;
       }
 
       streamRef.current = stream;
 
-      const ctx = new AudioCtx();
-      audioCtxRef.current = ctx;
+      if (!ctx) {
+        ctx = new AudioCtx();
+        audioCtxRef.current = ctx;
+      }
       if (ctx.state === 'suspended') {
         await ctx.resume().catch(() => {});
       }
@@ -389,11 +436,12 @@ export function VoiceSearchModal({ onIdentified, onClose }: VoiceSearchModalProp
       processor.connect(muteGain);
       muteGain.connect(ctx.destination);
 
+      const inputSampleRate = ctx.sampleRate || 44100;
       processor.onaudioprocess = (ev) => {
         if (cancelledRef.current || submittingRef.current) return;
         if (totalPcmSamplesRef.current >= MAX_CAPTURE_SAMPLES) return;
         const inputData = ev.inputBuffer.getChannelData(0);
-        const resampled = downsampleTo16kInt16(inputData, ctx.sampleRate);
+        const resampled = downsampleTo16kInt16(inputData, inputSampleRate);
         if (resampled.length > 0) {
           pcmChunksRef.current.push(resampled);
           totalPcmSamplesRef.current += resampled.length;
@@ -415,43 +463,47 @@ export function VoiceSearchModal({ onIdentified, onClose }: VoiceSearchModalProp
       };
       rafRef.current = requestAnimationFrame(updateBars);
 
-      // Parallel continuous speech recognition (catches spoken queries or lyrics simultaneously)
-      const win = window as unknown as {
-        SpeechRecognition?: SpeechRecognitionCtor;
-        webkitSpeechRecognition?: SpeechRecognitionCtor;
-      };
-      const Recognition = win.SpeechRecognition || win.webkitSpeechRecognition;
-      if (Recognition) {
-        try {
-          const recognition = new Recognition();
-          recognition.lang = navigator.language || 'en-IN';
-          recognition.interimResults = true;
-          recognition.continuous = true;
-          recognition.maxAlternatives = 1;
-          recognitionRef.current = recognition;
+      // IMPORTANT FOR MOBILE: On Android/iOS, running SpeechRecognition concurrently with
+      // getUserMedia steals or mutes the hardware microphone stream! Only run parallel
+      // SpeechRecognition on desktop browsers; mobile uses dedicated "Speak" mode toggle.
+      const mobile = isLikelyMobileDevice();
+      if (!mobile && speechSupported) {
+        const win = window as unknown as {
+          SpeechRecognition?: SpeechRecognitionCtor;
+          webkitSpeechRecognition?: SpeechRecognitionCtor;
+        };
+        const Recognition = win.SpeechRecognition || win.webkitSpeechRecognition;
+        if (Recognition) {
+          try {
+            const recognition = new Recognition();
+            recognition.lang = navigator.languages?.[0] || navigator.language || 'en-IN';
+            recognition.interimResults = true;
+            recognition.continuous = true;
+            recognition.maxAlternatives = 1;
+            recognitionRef.current = recognition;
 
-          recognition.onresult = (event) => {
-            if (cancelledRef.current || submittingRef.current) return;
-            let txt = '';
-            for (let i = 0; i < event.results.length; i++) {
-              const res = event.results[i];
-              if (res?.[0]?.transcript) {
-                txt += (txt ? ' ' : '') + res[0].transcript;
+            recognition.onresult = (event) => {
+              if (cancelledRef.current || submittingRef.current) return;
+              let txt = '';
+              for (let i = 0; i < event.results.length; i++) {
+                const res = event.results[i];
+                if (res?.[0]?.transcript) {
+                  txt += (txt ? ' ' : '') + res[0].transcript;
+                }
               }
-            }
-            const clean = txt.replace(/\s+/g, ' ').trim();
-            if (clean) {
-              speechTranscriptRef.current = clean;
-              setHeardPreview(clean);
-            }
-          };
+              const clean = txt.replace(/\s+/g, ' ').trim();
+              if (clean) {
+                speechTranscriptRef.current = clean;
+                setHeardPreview(clean);
+              }
+            };
 
-          // Non-fatal: music playback often produces non-speech errors, let Shazam PCM continue
-          recognition.onerror = () => {};
-          recognition.onend = () => {};
-          recognition.start();
-        } catch {
-          // Parallel speech optional; Shazam PCM still captures everything
+            recognition.onerror = () => {};
+            recognition.onend = () => {};
+            recognition.start();
+          } catch {
+            // Optional desktop helper
+          }
         }
       }
 
@@ -466,24 +518,25 @@ export function VoiceSearchModal({ onIdentified, onClose }: VoiceSearchModalProp
       }, AUTO_CAPTURE_MS);
     } catch (err) {
       if (cancelledRef.current) return;
+      ctx?.close().catch(() => {});
       const name = err instanceof Error ? err.name : '';
       if (name === 'NotAllowedError' || name === 'PermissionDeniedError') {
         setStage('error');
         setErrorMsg('Microphone permission denied. Please allow mic access in your browser.');
       } else {
-        fallbackSpeechRecognition();
+        startSpeakOnlyMode();
       }
     }
-  }, [cleanupStreams, fallbackSpeechRecognition, submitCapturedAudio]);
+  }, [cleanupStreams, speechSupported, startSpeakOnlyMode, submitCapturedAudio]);
 
   useEffect(() => {
     cancelledRef.current = false;
-    startCapture();
+    startSongCapture();
     return () => {
       cancelledRef.current = true;
       cleanupStreams();
     };
-  }, [cleanupStreams, startCapture]);
+  }, [cleanupStreams, startSongCapture]);
 
   useEffect(() => {
     function onKeyDown(e: KeyboardEvent) {
@@ -498,7 +551,7 @@ export function VoiceSearchModal({ onIdentified, onClose }: VoiceSearchModalProp
       window.clearTimeout(autoStopTimerRef.current);
       autoStopTimerRef.current = null;
     }
-    if (audioCtxRef.current || pcmChunksRef.current.length > 0) {
+    if (captureMode === 'song' && (audioCtxRef.current || pcmChunksRef.current.length > 0)) {
       submitCapturedAudio();
     } else if (recognitionRef.current) {
       recognitionRef.current.stop();
@@ -515,7 +568,7 @@ export function VoiceSearchModal({ onIdentified, onClose }: VoiceSearchModalProp
     >
       <div
         onClick={(e) => e.stopPropagation()}
-        className="w-full max-w-md overflow-hidden rounded-2xl border border-[#E5E3DD] bg-white p-6 shadow-2xl dark:border-[#27272F] dark:bg-[#141418]"
+        className="w-full max-w-md overflow-hidden rounded-2xl border border-[#E5E3DD] bg-white p-5 shadow-2xl sm:p-6 dark:border-[#27272F] dark:bg-[#141418]"
       >
         <div className="flex items-center justify-between gap-3">
           <div className="flex items-center gap-2">
@@ -534,8 +587,47 @@ export function VoiceSearchModal({ onIdentified, onClose }: VoiceSearchModalProp
           </button>
         </div>
 
+        {/* Mode Switcher: Works cleanly on both Android/iOS mobile & Laptop */}
+        {speechSupported && stage !== 'analyzing' && stage !== 'matched' && (
+          <div className="mt-3 grid grid-cols-2 gap-1.5 rounded-xl border border-[#E5E3DD] bg-[#FAF9F7] p-1 dark:border-[#27272F] dark:bg-[#1E1E24]">
+            <button
+              type="button"
+              onClick={() => {
+                if (captureMode !== 'song' || stage === 'error') {
+                  startSongCapture();
+                }
+              }}
+              className={`flex h-9 cursor-pointer items-center justify-center gap-1.5 rounded-lg text-xs font-semibold transition-colors ${
+                captureMode === 'song'
+                  ? 'bg-[#E11D48] text-white shadow-xs'
+                  : 'text-[#5C5A55] hover:text-[#111111] dark:text-[#A1A1AA] dark:hover:text-white'
+              }`}
+            >
+              <Volume2 className="h-3.5 w-3.5" />
+              <span>Recognize Song</span>
+            </button>
+
+            <button
+              type="button"
+              onClick={() => {
+                if (captureMode !== 'speak' || stage === 'error') {
+                  startSpeakOnlyMode();
+                }
+              }}
+              className={`flex h-9 cursor-pointer items-center justify-center gap-1.5 rounded-lg text-xs font-semibold transition-colors ${
+                captureMode === 'speak'
+                  ? 'bg-[#E11D48] text-white shadow-xs'
+                  : 'text-[#5C5A55] hover:text-[#111111] dark:text-[#A1A1AA] dark:hover:text-white'
+              }`}
+            >
+              <Mic className="h-3.5 w-3.5" />
+              <span>Speak Search</span>
+            </button>
+          </div>
+        )}
+
         {/* Center Visualizer / Status */}
-        <div className="mt-6 flex flex-col items-center text-center">
+        <div className="mt-5 flex flex-col items-center text-center">
           <div
             className={`flex h-20 w-20 items-center justify-center rounded-full transition-colors ${
               stage === 'listening'
@@ -551,13 +643,15 @@ export function VoiceSearchModal({ onIdentified, onClose }: VoiceSearchModalProp
               <Loader2 className="h-8 w-8 animate-spin" />
             ) : stage === 'matched' ? (
               <Search className="h-8 w-8" />
+            ) : captureMode === 'song' ? (
+              <Volume2 className="h-8 w-8" />
             ) : (
               <Mic className="h-8 w-8" />
             )}
           </div>
 
           {/* Live Audio Level Bars */}
-          {stage === 'listening' && (
+          {stage === 'listening' && captureMode === 'song' && (
             <div
               aria-hidden="true"
               className="mt-5 flex h-9 items-center justify-center gap-1"
@@ -579,7 +673,7 @@ export function VoiceSearchModal({ onIdentified, onClose }: VoiceSearchModalProp
           <p className="mt-1.5 text-xs text-[#5C5A55] dark:text-[#A1A1AA]">
             {stage === 'error'
               ? errorMsg
-              : stage === 'listening'
+              : stage === 'listening' && captureMode === 'song'
                 ? `${subText} · ${secondsElapsed}s / 6s`
                 : subText}
           </p>
@@ -598,28 +692,40 @@ export function VoiceSearchModal({ onIdentified, onClose }: VoiceSearchModalProp
         </div>
 
         {/* Bottom Actions */}
-        <div className="mt-6 flex items-center gap-2.5">
+        <div className="mt-6 flex flex-wrap items-center gap-2">
           {stage === 'listening' && (
             <button
               type="button"
               onClick={handleStopNow}
-              disabled={secondsElapsed < 1}
+              disabled={captureMode === 'song' && secondsElapsed < 1}
               className="inline-flex h-11 flex-1 cursor-pointer items-center justify-center gap-2 rounded-xl bg-[#E11D48] px-4 text-sm font-semibold text-white transition-colors hover:bg-[#BE123C] disabled:cursor-not-allowed disabled:opacity-50"
             >
               <Square className="h-3.5 w-3.5 fill-current" />
-              <span>Identify Now</span>
+              <span>{captureMode === 'song' ? 'Identify Now' : 'Search Now'}</span>
             </button>
           )}
 
           {stage === 'error' && (
-            <button
-              type="button"
-              onClick={startCapture}
-              className="inline-flex h-11 flex-1 cursor-pointer items-center justify-center gap-2 rounded-xl bg-[#E11D48] px-4 text-sm font-semibold text-white transition-colors hover:bg-[#BE123C]"
-            >
-              <Mic className="h-4 w-4" />
-              <span>Try Again</span>
-            </button>
+            <>
+              <button
+                type="button"
+                onClick={captureMode === 'song' ? startSongCapture : () => startSpeakOnlyMode()}
+                className="inline-flex h-11 flex-1 cursor-pointer items-center justify-center gap-2 rounded-xl bg-[#E11D48] px-4 text-sm font-semibold text-white transition-colors hover:bg-[#BE123C]"
+              >
+                {captureMode === 'song' ? <Volume2 className="h-4 w-4" /> : <Mic className="h-4 w-4" />}
+                <span>Try Again</span>
+              </button>
+              {speechSupported && captureMode === 'song' && (
+                <button
+                  type="button"
+                  onClick={() => startSpeakOnlyMode()}
+                  className="inline-flex h-11 cursor-pointer items-center justify-center gap-1.5 rounded-xl border border-[#E5E3DD] bg-[#FAF9F7] px-3.5 text-sm font-medium text-[#111111] transition-colors hover:border-[#E11D48] hover:text-[#E11D48] dark:border-[#27272F] dark:bg-[#1E1E24] dark:text-[#F4F4F6]"
+                >
+                  <Mic className="h-4 w-4 text-[#E11D48]" />
+                  <span>Speak</span>
+                </button>
+              )}
+            </>
           )}
 
           <button

@@ -237,6 +237,25 @@ function deriveFeedSeeds(
     seeds.push(trimmed);
   };
 
+  if (tab.kind === 'custom') {
+    const clauses = tab.name
+      .replace(/[|•/—–\n&]+/g, ',')
+      .split(/[,.;]+/)
+      .map((c) => c.trim())
+      .filter((c) => c.length >= 2);
+    for (const c of clauses.slice(0, 4)) {
+      const short = c.split(/\s+/).slice(0, 7).join(' ');
+      if (short) pushSeed(short);
+    }
+    if (seeds.length === 0) {
+      pushSeed(tab.name.split(/\s+/).slice(0, 7).join(' '));
+    }
+    return {
+      seeds: seeds.slice(0, 6),
+      personalized: likedItems.length > 0 || watchHistory.length > 0,
+    };
+  }
+
   for (const item of watchHistory.slice(0, 4)) {
     const phrase = cleanSeedPhrase(item.title);
     if (phrase) pushSeed(phrase);
@@ -262,19 +281,6 @@ function deriveFeedSeeds(
   if (tab.kind === 'kids' && seeds.length < 2) {
     for (const kidSeed of KIDS_DEFAULT_SEEDS) {
       pushSeed(kidSeed);
-    }
-  } else if (tab.kind === 'custom' && seeds.length === 0) {
-    const clauses = tab.name
-      .replace(/[|•/—–\n]+/g, ',')
-      .split(/[,.;]+/)
-      .map((c) => c.trim())
-      .filter((c) => c.length >= 2);
-    for (const c of clauses.slice(0, 3)) {
-      const short = c.split(/\s+/).slice(0, 5).join(' ');
-      if (short) pushSeed(short);
-    }
-    if (seeds.length === 0) {
-      pushSeed(tab.name.split(/\s+/).slice(0, 5).join(' '));
     }
   }
 
@@ -391,6 +397,7 @@ export default function App() {
   const [playingLikedQueue, setPlayingLikedQueue] = useState(false);
   const [playerStartSeconds, setPlayerStartSeconds] = useState(0);
   const musicAudioRef = useRef<MusicAudioHandle | null>(null);
+  const modeAnchorIdRef = useRef<string | null>(null);
   const [musicPlayback, setMusicPlayback] = useState<MusicPlaybackSnapshot>({
     isPlaying: true,
     currentTime: 0,
@@ -398,6 +405,38 @@ export default function App() {
     muted: false,
     volume: 100,
   });
+
+  useEffect(() => {
+    const anchorId = modeAnchorIdRef.current;
+    if (!anchorId) return;
+    modeAnchorIdRef.current = null;
+
+    let raf1 = 0;
+    let raf2 = 0;
+    raf1 = requestAnimationFrame(() => {
+      raf2 = requestAnimationFrame(() => {
+        const el = document.querySelector<HTMLElement>(
+          `[data-media-id="${CSS.escape(anchorId)}"]`
+        );
+        if (el) {
+          const targetTop = Math.max(0, window.scrollY + el.getBoundingClientRect().top - 76);
+          window.scrollTo({ top: targetTop, behavior: 'instant' as ScrollBehavior });
+        } else {
+          const queueEl = document.querySelector<HTMLElement>(
+            `[data-queue-id="${CSS.escape(anchorId)}"]`
+          );
+          if (queueEl) {
+            window.scrollTo({ top: 0, behavior: 'instant' as ScrollBehavior });
+          }
+        }
+      });
+    });
+
+    return () => {
+      cancelAnimationFrame(raf1);
+      cancelAnimationFrame(raf2);
+    };
+  }, [appMode]);
   const [isDesktop, setIsDesktop] = useState(() =>
     typeof window !== 'undefined' ? window.matchMedia('(min-width: 1024px)').matches : false
   );
@@ -960,6 +999,10 @@ export default function App() {
       setSearchContinuation(null);
       setQuery('');
       setActiveFeedSeed(null);
+      setFeedItems([]);
+      setFeedSeedsUsed([]);
+      setFeedDirectionLabel(undefined);
+      setFeedBatchClickedIds([]);
 
       const loadedData = tabDataMap[targetTab.id] || loadTabData(targetTab.id);
       setTabDataMap((prev) => (prev[targetTab.id] ? prev : { ...prev, [targetTab.id]: loadedData }));
@@ -1625,6 +1668,25 @@ export default function App() {
 
   function handleChangeMode(nextMode: 'videos' | 'music') {
     if (nextMode === appMode) return;
+
+    let anchorId: string | null = playingItemRef.current?.id || null;
+    if (!anchorId && typeof document !== 'undefined') {
+      const nodes = document.querySelectorAll<HTMLElement>('[data-media-id]');
+      for (const el of nodes) {
+        const rect = el.getBoundingClientRect();
+        if (rect.width === 0 && rect.height === 0) continue;
+        if (rect.bottom > 88) {
+          anchorId = el.dataset.mediaId || null;
+          break;
+        }
+      }
+    }
+    modeAnchorIdRef.current = anchorId;
+
+    if (nextMode === 'videos' && playingItemRef.current && musicPlayback.currentTime > 1) {
+      setPlayerStartSeconds(Math.floor(musicPlayback.currentTime));
+    }
+
     preferredModeRef.current = nextMode;
     setPreferredMode(nextMode);
     try {
@@ -1634,10 +1696,8 @@ export default function App() {
     }
     updateTabData(activeTabId, (prev) => ({ ...prev, appMode: nextMode }));
     setExpandedPlayer(null);
-    if (nextMode === 'videos') {
-      setPlayingItem(null);
-    }
-    if (viewMode === 'feed') {
+
+    if (viewMode === 'feed' && feedItemsRef.current.length === 0) {
       loadFeedForContext(currentTab, currentTabData, activeFeedSeed, {
         pivot: false,
         modeOverride: nextMode,
@@ -1702,8 +1762,8 @@ export default function App() {
   }, []);
 
   const displayedFeedSeeds = useMemo(() => {
-    const merged = Array.from(new Set([...feedSeedsUsed, ...feedSeedInfo.seeds]));
-    return merged.slice(0, 6);
+    if (feedSeedsUsed.length > 0) return feedSeedsUsed.slice(0, 6);
+    return feedSeedInfo.seeds.slice(0, 6);
   }, [feedSeedInfo.seeds, feedSeedsUsed]);
 
   const showDesktopMusicSplit =
@@ -2071,7 +2131,7 @@ export default function App() {
           );
         }}
         onSelectTab={handleSelectTab}
-        onCreateTabInline={handleCreateTab}
+        onOpenCreateTab={() => setTabModalState({ mode: 'create' })}
         onEditTab={(tab) => setTabModalState({ mode: 'edit', tab })}
         onOpenKidsPassword={() => setKidsPasswordOpen(true)}
       />

@@ -77,7 +77,7 @@ export function TabModal({
       onClick={onClose}
     >
       <div
-        className="w-full max-w-md rounded-2xl border border-[#E5E3DD] bg-white p-5 shadow-xl dark:border-[#27272F] dark:bg-[#141418]"
+        className="max-h-[90dvh] w-full max-w-md overflow-y-auto rounded-2xl border border-[#E5E3DD] bg-white p-5 shadow-xl dark:border-[#27272F] dark:bg-[#141418]"
         onClick={(e) => e.stopPropagation()}
       >
         <div className="flex items-start justify-between gap-3">

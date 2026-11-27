@@ -31,7 +31,7 @@ interface BottomNavProps {
   onOpenFeed: () => void;
   onOpenLiked: () => void;
   onSelectTab: (tab: AppTab) => void;
-  onCreateTabInline: (name: string) => void;
+  onOpenCreateTab: () => void;
   onEditTab: (tab: AppTab) => void;
   onOpenKidsPassword: () => void;
 }
@@ -49,22 +49,15 @@ export function BottomNav({
   onOpenFeed,
   onOpenLiked,
   onSelectTab,
-  onCreateTabInline,
+  onOpenCreateTab,
   onEditTab,
   onOpenKidsPassword,
 }: BottomNavProps) {
   const [menuOpen, setMenuOpen] = useState(false);
-  const [addingTab, setAddingTab] = useState(false);
-  const [newTabName, setNewTabName] = useState('');
   const popupRef = useRef<HTMLDivElement>(null);
-  const newTabInputRef = useRef<HTMLInputElement>(null);
 
   useEffect(() => {
-    if (!menuOpen) {
-      setAddingTab(false);
-      setNewTabName('');
-      return;
-    }
+    if (!menuOpen) return;
 
     function handleOutside(e: MouseEvent) {
       if (popupRef.current && !popupRef.current.contains(e.target as Node)) {
@@ -76,16 +69,6 @@ export function BottomNav({
     return () => document.removeEventListener('mousedown', handleOutside);
   }, [menuOpen]);
 
-  function handleAddSubmit(e: React.FormEvent) {
-    e.preventDefault();
-    const clean = newTabName.trim();
-    if (!clean) return;
-    onCreateTabInline(clean);
-    setNewTabName('');
-    setAddingTab(false);
-    setMenuOpen(false);
-  }
-
   const isKidsActive = activeTab.kind === 'kids';
 
   return (
@@ -95,7 +78,7 @@ export function BottomNav({
         <div
           role="dialog"
           aria-label="Tabs and theme menu"
-          className="fixed bottom-12 right-2 z-50 w-72 max-w-[calc(100vw-1rem)] overflow-hidden rounded-2xl border border-[#E5E3DD] bg-white shadow-xl dark:border-[#27272F] dark:bg-[#141418]"
+          className="fixed bottom-[calc(3rem+env(safe-area-inset-bottom))] right-2 z-50 w-72 max-w-[calc(100vw-1rem)] overflow-hidden rounded-2xl border border-[#E5E3DD] bg-white shadow-xl dark:border-[#27272F] dark:bg-[#141418]"
         >
           {/* Theme Toggle Header */}
           <div className="flex items-center justify-between border-b border-[#F2F0EC] px-3.5 py-2.5 dark:border-[#27272F]">
@@ -223,59 +206,29 @@ export function BottomNav({
             </ul>
           </div>
 
-          {/* Add New Tab Footer */}
+          {/* Add New Tab Footer (Opens centered multi-line TabModal so mobile keyboard never covers input) */}
           <div className="border-t border-[#F2F0EC] p-2.5 dark:border-[#27272F]">
-            {addingTab ? (
-              <form onSubmit={handleAddSubmit} className="flex items-center gap-1.5">
-                <input
-                  ref={newTabInputRef}
-                  type="text"
-                  maxLength={500}
-                  value={newTabName}
-                  onChange={(e) => {
-                    const val = e.target.value;
-                    const words = val.trim().split(/\s+/).filter(Boolean);
-                    if (words.length > 80) {
-                      setNewTabName(val.match(/^(?:\s*\S+){1,80}/)?.[0] ?? val);
-                    } else {
-                      setNewTabName(val);
-                    }
-                  }}
-                  placeholder="Tab topic (up to 80 words)..."
-                  autoFocus
-                  className="h-9 min-w-0 flex-1 rounded-lg border border-[#D8D5CE] bg-[#FAF9F7] px-2.5 text-xs text-[#111111] placeholder:text-[#73716C] focus:border-[#E11D48] focus:bg-white focus:outline-none dark:border-[#27272F] dark:bg-[#1E1E24] dark:text-white dark:placeholder:text-[#71717A]"
-                />
-                <button
-                  type="submit"
-                  disabled={!newTabName.trim()}
-                  className="h-9 shrink-0 cursor-pointer rounded-lg bg-[#E11D48] px-3 text-xs font-semibold text-white transition-colors hover:bg-[#BE123C] disabled:opacity-45"
-                >
-                  Add
-                </button>
-              </form>
-            ) : (
-              <button
-                type="button"
-                onClick={() => {
-                  setAddingTab(true);
-                  requestAnimationFrame(() => newTabInputRef.current?.focus());
-                }}
-                className="flex h-9 w-full cursor-pointer items-center justify-center gap-1.5 rounded-xl border border-dashed border-[#D8D5CE] bg-[#FAF9F7] text-xs font-semibold text-[#111111] transition-colors hover:border-[#E11D48] hover:text-[#E11D48] dark:border-[#27272F] dark:bg-[#1E1E24] dark:text-[#F4F4F6]"
-              >
-                <Plus className="h-3.5 w-3.5 text-[#E11D48]" />
-                <span>Add New Tab</span>
-              </button>
-            )}
+            <button
+              type="button"
+              onClick={() => {
+                setMenuOpen(false);
+                onOpenCreateTab();
+              }}
+              className="flex h-10 w-full cursor-pointer items-center justify-center gap-1.5 rounded-xl border border-dashed border-[#D8D5CE] bg-[#FAF9F7] text-xs font-semibold text-[#111111] transition-colors hover:border-[#E11D48] hover:text-[#E11D48] dark:border-[#27272F] dark:bg-[#1E1E24] dark:text-[#F4F4F6]"
+            >
+              <Plus className="h-3.5 w-3.5 text-[#E11D48]" />
+              <span>Add New Tab</span>
+            </button>
           </div>
         </div>
       )}
 
-      {/* Fixed Bottom Bar: Feed + Video/Music Switch + Like + Selected Tab (Bottom Right) */}
+      {/* Fixed Bottom Bar: Channel + Feed + Video/Music Switch + Like + Selected Tab (Bottom Right) */}
       <nav
         aria-label="Bottom navigation"
-        className="fixed inset-x-0 bottom-0 z-40 border-t border-[#E5E3DD] bg-white/95 backdrop-blur-md dark:border-[#27272F] dark:bg-[#141418]/95"
+        className="fixed inset-x-0 bottom-0 z-40 border-t border-[#E5E3DD] bg-white/95 pb-[env(safe-area-inset-bottom)] backdrop-blur-md dark:border-[#27272F] dark:bg-[#141418]/95"
       >
-        <div className="mx-auto flex h-11 max-w-[1440px] items-center justify-between gap-1 px-2 sm:px-4">
+        <div className="mx-auto flex h-11 max-w-[1440px] items-center justify-between gap-1 px-1.5 sm:px-4">
           <div className="flex min-w-0 items-center gap-1 sm:gap-1.5">
             {/* Channel Button */}
             <button
@@ -316,28 +269,28 @@ export function BottomNav({
                 role="tab"
                 aria-selected={appMode === 'videos'}
                 onClick={() => onChangeMode('videos')}
-                className={`inline-flex h-7 cursor-pointer items-center gap-1 rounded-md px-1.5 text-[11px] font-semibold transition-colors whitespace-nowrap sm:px-2 ${
+                className={`inline-flex h-7 cursor-pointer items-center gap-1 rounded-md px-1.5 text-[10px] font-semibold transition-colors whitespace-nowrap sm:px-2 sm:text-[11px] ${
                   appMode === 'videos'
                     ? 'bg-[#FFF1F3] text-[#BE123C] shadow-xs dark:bg-[#27272F] dark:text-white'
                     : 'text-[#5C5A55] hover:text-[#111111] dark:text-[#A1A1AA] dark:hover:text-white'
                 }`}
               >
                 <Film className="h-3 w-3 shrink-0" />
-                <span className="hidden xs:inline">Video</span>
+                <span>Video</span>
               </button>
               <button
                 type="button"
                 role="tab"
                 aria-selected={appMode === 'music'}
                 onClick={() => onChangeMode('music')}
-                className={`inline-flex h-7 cursor-pointer items-center gap-1 rounded-md px-1.5 text-[11px] font-semibold transition-colors whitespace-nowrap sm:px-2 ${
+                className={`inline-flex h-7 cursor-pointer items-center gap-1 rounded-md px-1.5 text-[10px] font-semibold transition-colors whitespace-nowrap sm:px-2 sm:text-[11px] ${
                   appMode === 'music'
                     ? 'bg-[#E11D48] text-white shadow-xs'
                     : 'text-[#5C5A55] hover:text-[#111111] dark:text-[#A1A1AA] dark:hover:text-white'
                 }`}
               >
                 <Music className="h-3 w-3 shrink-0" />
-                <span className="hidden xs:inline">Music</span>
+                <span>Music</span>
               </button>
             </div>
 
@@ -378,7 +331,7 @@ export function BottomNav({
             onClick={() => setMenuOpen((prev) => !prev)}
             aria-expanded={menuOpen}
             aria-label={`Current tab: ${activeTab.name}. Tap to switch tab or theme`}
-            className={`flex h-8 shrink-0 cursor-pointer items-center gap-1 rounded-lg border px-2 text-[11px] font-semibold transition-colors whitespace-nowrap sm:gap-1.5 sm:px-2.5 ${
+            className={`flex h-8 shrink-0 cursor-pointer items-center gap-1 rounded-lg border px-1.5 text-[11px] font-semibold transition-colors whitespace-nowrap sm:gap-1.5 sm:px-2.5 ${
               menuOpen
                 ? 'border-[#E11D48] bg-[#E11D48] text-white'
                 : 'border-[#E5E3DD] bg-[#FFF1F3] text-[#BE123C] hover:border-[#E11D48] dark:border-[#27272F] dark:bg-[#1E1E24] dark:text-[#F4F4F6] dark:hover:border-[#E11D48]'
@@ -390,7 +343,7 @@ export function BottomNav({
                 className={`h-3 w-3 shrink-0 ${menuOpen ? 'text-white' : 'text-[#E11D48]'}`}
               />
             )}
-            <span className="max-w-[74px] truncate sm:max-w-[96px]">{activeTab.name}</span>
+            <span className="max-w-[58px] truncate xs:max-w-[76px] sm:max-w-[100px]">{activeTab.name}</span>
             <ChevronUp
               className={`h-3.5 w-3.5 shrink-0 transition-transform ${
                 menuOpen ? 'rotate-180' : ''

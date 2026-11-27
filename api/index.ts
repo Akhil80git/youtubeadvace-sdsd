@@ -1051,6 +1051,43 @@ async function searchVideos(query: string, limit = 20): Promise<MediaItem[]> {
   return results;
 }
 
+async function searchVideosDeep(
+  query: string,
+  desiredUnseen: number,
+  excludeIds: Set<string>
+): Promise<MediaItem[]> {
+  const trimmed = query.trim();
+  if (!trimmed || trimmed.length > 100) return [];
+
+  const firstPage = await searchAllVideos(trimmed, false);
+  const collected: MediaItem[] = [];
+  const localSeen = new Set<string>();
+
+  for (const vid of firstPage.videos) {
+    if (!localSeen.has(vid.id)) {
+      localSeen.add(vid.id);
+      collected.push(vid);
+    }
+  }
+
+  const unseenCount = collected.filter((v) => !excludeIds.has(v.id)).length;
+  if (unseenCount < desiredUnseen && firstPage.continuation) {
+    try {
+      const nextPage = await fetchSearchContinuation(firstPage.continuation);
+      for (const vid of nextPage.videos) {
+        if (!localSeen.has(vid.id)) {
+          localSeen.add(vid.id);
+          collected.push(vid);
+        }
+      }
+    } catch {
+      // Keep first page results if continuation fails
+    }
+  }
+
+  return collected;
+}
+
 async function searchAllVideos(query: string, includeChannels = true) {
   const trimmed = query.trim();
   if (!trimmed || trimmed.length > 100) {
@@ -1248,50 +1285,247 @@ interface SmartFeedInput {
 }
 
 function extractTabTopicQueries(tabName: string): string[] {
-  const cleaned = tabName.replace(/[|•/—–\n]+/g, ',').trim();
+  const cleaned = tabName
+    .replace(/[|•/—–\n&]+/g, ',')
+    .replace(/\s+/g, ' ')
+    .trim();
   if (!cleaned) return [];
+
   const clauses = cleaned
     .split(/[,.;]+/)
     .map((c) => c.trim())
     .filter((c) => c.length >= 2);
+
   const queries: string[] = [];
   for (const clause of clauses) {
     const words = clause.split(/\s+/).filter(Boolean);
-    if (words.length <= 6) {
+    if (words.length <= 7) {
       queries.push(words.join(' '));
     } else {
-      queries.push(words.slice(0, 6).join(' '));
-      if (words.length > 8) {
-        queries.push(words.slice(6, 12).join(' '));
+      for (let i = 0; i < words.length && queries.length < 6; i += 5) {
+        const chunk = words.slice(i, i + 6).join(' ');
+        if (chunk.length >= 2) queries.push(chunk);
       }
     }
   }
+
   if (queries.length === 0) {
-    queries.push(cleaned.split(/\s+/).slice(0, 6).join(' '));
+    queries.push(cleaned.split(/\s+/).slice(0, 7).join(' '));
   }
-  return Array.from(new Set(queries)).slice(0, 4);
+  return Array.from(new Set(queries)).slice(0, 5);
+}
+
+const STYLE_KEYWORDS = [
+  'punjabi',
+  'hindi',
+  'bollywood',
+  'english',
+  'lofi',
+  'romantic',
+  'sad',
+  'party',
+  'remix',
+  'phonk',
+  'rap',
+  'hip hop',
+  'bhojpuri',
+  'haryanvi',
+  'tamil',
+  'telugu',
+  'marathi',
+  'gujarati',
+  'bhajan',
+  'devotional',
+  'sufi',
+  'qawwali',
+  'acoustic',
+  'unplugged',
+  'instrumental',
+  'mashup',
+  'gym',
+  'workout',
+  'chill',
+  'dance',
+  'dj',
+  'old',
+  '90s',
+  'retro',
+  'pop',
+  'indie',
+];
+
+function cleanMediaPhrase(raw: string, maxWords = 5): string {
+  return raw
+    .replace(/\[[^\]]*\]|\([^)]*\)/g, ' ')
+    .replace(/\b(official|video|audio|lyrics?|full\s+song|4k|hd|music\s+video|live|shorts?|ft\.?|feat\.?)\b/gi, ' ')
+    .replace(/[|•/—–-]+/g, ' ')
+    .replace(/\s+/g, ' ')
+    .trim()
+    .split(' ')
+    .filter((w) => w.length > 1)
+    .slice(0, maxWords)
+    .join(' ');
+}
+
+function buildCustomTabSeeds(input: SmartFeedInput): {
+  seeds: string[];
+  directionLabel: string;
+} {
+  const skippedSet = new Set(input.skippedSeeds.map((s) => s.trim().toLowerCase()));
+  const baseTopics = extractTabTopicQueries(input.tabName);
+  const primaryAnchor = baseTopics[0] || input.tabName.trim().slice(0, 60);
+  const lowerAnchor = primaryAnchor.toLowerCase();
+
+  const chosen: string[] = [];
+  const chosenSet = new Set<string>();
+  const targetSeedsCount = input.limit >= 25 ? 6 : 5;
+
+  const pushTopicSeed = (raw: string, allowSkipped = false) => {
+    const clean = raw.replace(/\s+/g, ' ').trim().slice(0, 80);
+    const key = clean.toLowerCase();
+    if (clean.length < 2 || chosenSet.has(key)) return;
+    if (!allowSkipped && skippedSet.has(key)) return;
+    chosenSet.add(key);
+    chosen.push(clean);
+  };
+
+  // Detect preferred taste styles & artists ONLY from what user clicked/liked inside this tab
+  const tasteItems = [...input.liked.slice(0, 6), ...input.watched.slice(0, 6)];
+  const detectedStyles: string[] = [];
+  const seenStyles = new Set<string>();
+  const detectedArtists: string[] = [];
+  const seenArtists = new Set<string>();
+  const likedTitleSnippets: string[] = [];
+
+  for (const item of tasteItems) {
+    const lowerTitle = item.title.toLowerCase();
+    for (const kw of STYLE_KEYWORDS) {
+      if (lowerTitle.includes(kw) && !lowerAnchor.includes(kw) && !seenStyles.has(kw)) {
+        seenStyles.add(kw);
+        detectedStyles.push(kw);
+      }
+    }
+    if (item.channelTitle) {
+      const ch = cleanMediaPhrase(item.channelTitle, 4);
+      const chKey = ch.toLowerCase();
+      if (
+        ch.length >= 2 &&
+        !/^(youtube|various artists|topic)$/i.test(ch) &&
+        !seenArtists.has(chKey)
+      ) {
+        seenArtists.add(chKey);
+        detectedArtists.push(ch);
+      }
+    }
+    const cleanTitle = cleanMediaPhrase(item.title, 4);
+    if (cleanTitle.length >= 3 && likedTitleSnippets.length < 3) {
+      likedTitleSnippets.push(cleanTitle);
+    }
+  }
+
+  const isMusicTopic =
+    input.appMode === 'music' ||
+    /\b(song|songs|music|gaana|gana|track|tracks|reels?|instagram|lofi|dj|playlist|hits|bhajan|rap|beat)\b/i.test(
+      primaryAnchor
+    );
+
+  // Build natural on-topic variations strictly derived from the tab description
+  const onTopicVariations: string[] = [...baseTopics];
+  if (/\b(instagram|insta|reel|reels)\b/i.test(primaryAnchor)) {
+    const mediaWord = /\bsong|music|gaana|audio|track\b/i.test(primaryAnchor) ? 'songs' : 'videos';
+    onTopicVariations.push(
+      `instagram viral reels ${mediaWord}`,
+      `trending instagram reels ${mediaWord}`,
+      `latest instagram trending ${mediaWord}`,
+      `popular reels ${mediaWord} playlist`,
+      `new viral instagram ${mediaWord} 2025`,
+      `most trending instagram ${mediaWord} mix`
+    );
+  } else if (isMusicTopic) {
+    onTopicVariations.push(
+      `latest ${primaryAnchor}`,
+      `trending ${primaryAnchor}`,
+      `${primaryAnchor} playlist`,
+      `popular ${primaryAnchor}`,
+      `new ${primaryAnchor} mix`,
+      `best ${primaryAnchor}`
+    );
+  } else {
+    onTopicVariations.push(
+      `latest ${primaryAnchor}`,
+      `best ${primaryAnchor}`,
+      `trending ${primaryAnchor}`,
+      `popular ${primaryAnchor}`,
+      `${primaryAnchor} playlist`,
+      `new ${primaryAnchor}`
+    );
+  }
+
+  const hasTaste = tasteItems.length > 0 && !input.pivot;
+
+  if (hasTaste) {
+    // 1) Always keep core tab topic seeds FIRST so feed stays 100% aligned with tab intent
+    for (const topic of baseTopics.slice(0, 2)) {
+      pushTopicSeed(topic);
+    }
+    // 2) Adapt within the tab topic using detected style/language/artist from liked/watched items
+    for (const style of detectedStyles.slice(0, 2)) {
+      pushTopicSeed(`${style} ${primaryAnchor}`);
+    }
+    for (const artist of detectedArtists.slice(0, 2)) {
+      pushTopicSeed(`${artist} ${primaryAnchor}`);
+    }
+    for (const snippet of likedTitleSnippets.slice(0, 2)) {
+      pushTopicSeed(
+        isMusicTopic ? `${snippet} similar songs` : `${snippet} ${baseTopics[0] || ''}`
+      );
+    }
+  } else if (input.pivot) {
+    // Pivot still stays 100% inside the tab topic, rotating fresh on-topic angles
+    for (const variant of onTopicVariations.slice(1)) {
+      pushTopicSeed(variant);
+    }
+  }
+
+  // Fill remaining slots ONLY from onTopicVariations (never random unrelated pools!)
+  for (const variant of onTopicVariations) {
+    if (chosen.length >= targetSeedsCount) break;
+    pushTopicSeed(variant);
+  }
+
+  // Safety pass ignoring skippedSet if skipped filters removed too many on-topic angles
+  if (chosen.length < 3) {
+    for (const variant of onTopicVariations) {
+      if (chosen.length >= targetSeedsCount) break;
+      pushTopicSeed(variant, true);
+    }
+  }
+
+  const finalSeeds = chosen.slice(0, targetSeedsCount);
+  const tasteSummary =
+    detectedStyles[0] || detectedArtists[0] || likedTitleSnippets[0] || '';
+  const directionLabel = hasTaste && tasteSummary
+    ? `${primaryAnchor} · tuned to ${tasteSummary}`
+    : `${primaryAnchor} · strict tab mix`;
+
+  return { seeds: finalSeeds, directionLabel: directionLabel.slice(0, 80) };
 }
 
 function buildDeterministicSmartSeeds(input: SmartFeedInput): {
   seeds: string[];
   directionLabel: string;
 } {
+  if (input.tabKind === 'custom' && input.tabName.trim()) {
+    return buildCustomTabSeeds(input);
+  }
+
   const skippedSet = new Set(input.skippedSeeds.map((s) => s.trim().toLowerCase()));
   const chosen: string[] = [];
   const chosenSet = new Set<string>();
   const targetSeedsCount = input.limit >= 25 ? 6 : 5;
 
   const pushUnique = (raw: string) => {
-    const clean = raw
-      .replace(/\[[^\]]*\]|\([^)]*\)/g, ' ')
-      .replace(/\b(official|video|audio|lyrics?|full\s+song|4k|hd|music\s+video|live)\b/gi, ' ')
-      .replace(/[|•/—–-]+/g, ' ')
-      .replace(/\s+/g, ' ')
-      .trim()
-      .split(' ')
-      .filter((w) => w.length > 1)
-      .slice(0, 6)
-      .join(' ');
+    const clean = cleanMediaPhrase(raw, 6);
     const key = clean.toLowerCase();
     if (clean.length < 2 || chosenSet.has(key) || skippedSet.has(key)) return;
     chosenSet.add(key);
@@ -1311,11 +1545,6 @@ function buildDeterministicSmartSeeds(input: SmartFeedInput): {
         pushUnique(`${l.channelTitle} ${input.appMode === 'music' ? 'hits' : ''}`);
       }
     }
-    if (input.tabKind === 'custom' && input.tabName) {
-      for (const tq of extractTabTopicQueries(input.tabName)) {
-        pushUnique(tq);
-      }
-    }
     for (const q of input.recentSearches.slice(0, 3)) {
       pushUnique(q);
     }
@@ -1323,11 +1552,6 @@ function buildDeterministicSmartSeeds(input: SmartFeedInput): {
       pushUnique(f.title);
     }
   } else {
-    if (input.tabKind === 'custom' && input.tabName) {
-      for (const tq of extractTabTopicQueries(input.tabName)) {
-        pushUnique(`${tq} mix`);
-      }
-    }
     for (const q of input.recentSearches.slice(0, 2)) {
       pushUnique(q);
     }
@@ -1357,11 +1581,9 @@ function buildDeterministicSmartSeeds(input: SmartFeedInput): {
     ? `Fresh picks · ${finalSeeds.slice(0, 2).join(' · ')}`
     : input.watched.length > 0 || input.liked.length > 0
       ? `Based on what you watch · ${finalSeeds.slice(0, 2).join(' · ')}`
-      : input.tabKind === 'custom' && input.tabName
-        ? `Tab topic · ${finalSeeds.slice(0, 2).join(' · ')}`
-        : input.appMode === 'music'
-          ? 'Discovery Music Mix'
-          : 'Discovery Mix';
+      : input.appMode === 'music'
+        ? 'Discovery Music Mix'
+        : 'Discovery Mix';
 
   return { seeds: finalSeeds, directionLabel };
 }
@@ -1397,16 +1619,16 @@ async function generateSmartFeedDirection(input: SmartFeedInput): Promise<{
 
   try {
     const prompt = [
-      `You are a smart YouTube recommendation curator.`,
+      `You are a strict, accurate YouTube recommendation curator.`,
       `Tab description/name: "${input.tabName}" (kind: ${input.tabKind}). Playback mode: ${input.appMode === 'music' ? 'AUDIO/MUSIC SONGS ONLY' : 'VIDEOS'}.`,
       input.tabKind === 'custom'
-        ? `CRITICAL CUSTOM TAB INTENT: The user created this custom tab specifically for "${input.tabName}". Every recommendation MUST stay aligned with this tab description combined with what they watch inside this tab.`
+        ? `STRICT CUSTOM TAB RULE: The user explicitly requested "${input.tabName}". EVERY SINGLE search query MUST stay 100% true to "${input.tabName}". NEVER output generic unrelated songs or videos. If the user watched/liked items inside this tab, adapt the sub-style/artist/language ONLY within "${input.tabName}".`
         : '',
       input.tabKind === 'kids'
         ? 'CRITICAL: Keep all queries 100% kid-safe, educational, cartoons, rhymes, or family-friendly.'
         : '',
       input.watched.length > 0
-        ? `Recently clicked/watched videos (HIGHEST PRIORITY, newest first): ${input.watched
+        ? `Recently clicked/watched videos (newest first): ${input.watched
             .slice(0, 10)
             .map((w) => `"${w.title}"${w.channelTitle ? ` by ${w.channelTitle}` : ''}`)
             .join('; ')}`
@@ -1417,18 +1639,18 @@ async function generateSmartFeedDirection(input: SmartFeedInput): Promise<{
             .map((l) => `"${l.title}"${l.channelTitle ? ` by ${l.channelTitle}` : ''}`)
             .join('; ')}`
         : '',
-      input.recentSearches.length > 0
+      input.recentSearches.length > 0 && input.tabKind !== 'custom'
         ? `Recent searches: ${input.recentSearches.slice(0, 6).join(', ')}`
         : '',
-      input.followedChannels.length > 0
+      input.followedChannels.length > 0 && input.tabKind !== 'custom'
         ? `Followed channels: ${input.followedChannels.slice(0, 6).map((c) => c.title).join(', ')}`
         : '',
       input.skippedSeeds.length > 0
         ? `Avoid repeating these previously skipped queries: ${input.skippedSeeds.slice(0, 8).join(', ')}`
         : '',
       input.pivot
-        ? `PIVOT MODE: Suggest ${desiredSeeds} fresh, varied YouTube search queries within or adjacent to the user's tab topic that feel refreshing and different from skipped picks.`
-        : `DIRECTION MODE: Analyze what the user is actively watching and liking right now. Suggest ${desiredSeeds} diverse YouTube search queries that bring MORE of the exact same genre, artist, creator style, language, and topic so we can serve ${input.limit} fresh unseen picks.`,
+        ? `PIVOT MODE: Suggest ${desiredSeeds} fresh, varied YouTube search queries strictly inside the user's tab topic ("${input.tabName}") without drifting off-topic.`
+        : `DIRECTION MODE: Analyze what the user is actively watching and liking right now. Suggest ${desiredSeeds} YouTube search queries that bring MORE of that exact taste while staying strictly aligned with the tab topic.`,
       input.appMode === 'music'
         ? `Every query MUST yield listenable songs/music tracks.`
         : `Return concise, natural YouTube search queries (2 to 6 words each).`,
@@ -1499,9 +1721,9 @@ async function fetchPersonalizedFeed(
   const seedsUsed =
     cleanedSeeds.length > 0 ? cleanedSeeds.slice(0, 6) : DEFAULT_FEED_SEEDS.slice(0, 4);
 
-  const perSeedLimit = limit >= 25 ? 20 : 14;
+  const desiredPerBucket = limit >= 25 ? 12 : 8;
   const settled = await Promise.allSettled(
-    seedsUsed.map((seed) => searchVideos(seed, perSeedLimit))
+    seedsUsed.map((seed) => searchVideosDeep(seed, desiredPerBucket, excludeIds))
   );
   const buckets: MediaItem[][] = settled.map((res) =>
     res.status === 'fulfilled' ? res.value : []

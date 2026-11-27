@@ -64,12 +64,28 @@ export function DesktopSplitPlayer({
   onOpenChannel,
 }: DesktopSplitPlayerProps) {
   const hostRef = useRef<HTMLDivElement>(null);
+  const queueListRef = useRef<HTMLDivElement>(null);
   const playerRef = useRef<YTPlayerInstance | null>(null);
   const loadedIdRef = useRef('');
   const onEndedRef = useRef(onEnded);
   const [fallback, setFallback] = useState(false);
 
   onEndedRef.current = onEnded;
+
+  useEffect(() => {
+    const container = queueListRef.current;
+    if (!container || !playingItem.id) return;
+    const rafId = requestAnimationFrame(() => {
+      const row = container.querySelector<HTMLElement>(
+        `[data-queue-id="${CSS.escape(playingItem.id)}"]`
+      );
+      if (!row) return;
+      const targetTop =
+        row.offsetTop - container.offsetTop - container.clientHeight / 2 + row.clientHeight / 2;
+      container.scrollTop = Math.max(0, targetTop);
+    });
+    return () => cancelAnimationFrame(rafId);
+  }, [playingItem.id]);
 
   useEffect(() => {
     if (!isValidVideoId(playingItem.id)) return;
@@ -354,13 +370,17 @@ export function DesktopSplitPlayer({
             </button>
           </div>
 
-          <div className="max-h-[calc(100vh-11rem)] divide-y divide-[#F2F0EC] overflow-y-auto dark:divide-[#27272F]">
+          <div
+            ref={queueListRef}
+            className="max-h-[calc(100vh-11rem)] divide-y divide-[#F2F0EC] overflow-y-auto dark:divide-[#27272F]"
+          >
             {queue.map((vid, idx) => {
               const active = vid.id === playingItem.id;
               const vidLiked = isLiked(vid.id);
               return (
                 <div
                   key={vid.id}
+                  data-queue-id={vid.id}
                   className={`group flex items-center gap-3 p-2.5 transition-colors ${
                     active
                       ? 'bg-[#FFF1F3] dark:bg-[#E11D48]/15'

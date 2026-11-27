@@ -13,6 +13,7 @@ import {
   VolumeX,
   X,
 } from 'lucide-react';
+import { useEffect, useRef } from 'react';
 import type { MediaItem, MusicPlaybackSnapshot } from '../types';
 
 interface DesktopMusicSplitPlayerProps {
@@ -78,6 +79,22 @@ export function DesktopMusicSplitPlayer({
   onOpenChannel,
   onClose,
 }: DesktopMusicSplitPlayerProps) {
+  const queueListRef = useRef<HTMLDivElement>(null);
+
+  useEffect(() => {
+    const container = queueListRef.current;
+    if (!container || !playingItem.id) return;
+    const rafId = requestAnimationFrame(() => {
+      const row = container.querySelector<HTMLElement>(
+        `[data-queue-id="${CSS.escape(playingItem.id)}"]`
+      );
+      if (!row) return;
+      const targetTop =
+        row.offsetTop - container.offsetTop - container.clientHeight / 2 + row.clientHeight / 2;
+      container.scrollTop = Math.max(0, targetTop);
+    });
+    return () => cancelAnimationFrame(rafId);
+  }, [playingItem.id]);
   const likedActive = isLiked(playingItem.id);
   const currentIndex = queue.findIndex((q) => q.id === playingItem.id);
   const progressPct =
@@ -303,7 +320,10 @@ export function DesktopMusicSplitPlayer({
             </button>
           </div>
 
-          <div className="max-h-[calc(100vh-11rem)] divide-y divide-[#F2F0EC] overflow-y-auto dark:divide-[#27272F]">
+          <div
+            ref={queueListRef}
+            className="max-h-[calc(100vh-11rem)] divide-y divide-[#F2F0EC] overflow-y-auto dark:divide-[#27272F]"
+          >
             {queue.map((track, idx) => {
               const active = track.id === playingItem.id;
               const trackLiked = isLiked(track.id);
@@ -311,6 +331,7 @@ export function DesktopMusicSplitPlayer({
               return (
                 <div
                   key={track.id}
+                  data-queue-id={track.id}
                   className={`group flex items-center gap-3 px-4 py-2.5 transition-colors ${
                     active
                       ? 'bg-[#FFF1F3] dark:bg-[#E11D48]/15'
